@@ -8,7 +8,7 @@
 ;; Maintainer:      Mark A. Hershberger <mah@everybody.org>
 ;; Created:         September 08, 2001
 ;; Keywords:        personality, identity, news, mail, gnus
-;; Version:         1.7.0
+;; Version:         1.8.0
 ;; Latest Version:  http://github.com/hexmode/gnus-alias/
 
 ;; COPYRIGHT NOTICE
@@ -121,6 +121,14 @@
 ;;
 ;;  Anytime that message-x is used for completion, a new identity will
 ;;  be determined.
+;;
+;;  If you store `gnus-alias' Identity aliases in a BBDB field, you can
+;;  have gnus-alias select an Identity from the first address in the To
+;;  header.  Set `gnus-alias-use-bbdb-aliases' to non-nil and add an
+;;  xfield (default `gnus-alias', see `gnus-alias-bbdb-alias-field') to your
+;;  BBDB records containing the Identity alias to use.  The lookup is
+;;  performed when a message is set up (e.g. when replying) and when
+;;  the first To address is entered or completed.
 ;;
 ;;  Switching Identities interactively is as easy as calling one of
 ;;  the following two functions:
@@ -237,6 +245,11 @@
   (set (make-local-variable 'byte-compile-dynamic) t))
 
 (require 'message)
+
+(declare-function bbdb-message-search "bbdb-com" (name mail))
+(declare-function bbdb-record-xfield "bbdb" (record label))
+(declare-function mail-extract-address-components "mail-extr"
+                  (address &optional all))
 
 ;;; **************************************************************************
 ;;; ***** customization routines
@@ -583,6 +596,35 @@ to bring up an Identity menu to select from.  If nil, then it's not."
   :group 'gnus-alias)
 
 ;; ---------------------------------------------------------------------------
+(defcustom gnus-alias-use-bbdb-aliases nil
+  "Use BBDB aliases to select an Identity for the first To address.
+
+When non-nil, gnus-alias looks up the first address in the To header
+in BBDB.  If the matching record has the xfield named by
+`gnus-alias-bbdb-alias-field', its value is used as an Identity alias
+from `gnus-alias-identity-alist'.
+
+The lookup happens when a message is set up (for example when
+replying) and when the first To address is entered or completed."
+  :type 'boolean
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'gnus-alias-bbdb-enable)
+           (if val
+               (gnus-alias-bbdb-enable)
+             (gnus-alias-bbdb-disable))))
+  :group 'gnus-alias)
+
+;; ...........................................................................
+(defcustom gnus-alias-bbdb-alias-field 'gnus-alias
+  "BBDB xfield used to look up a `gnus-alias' Identity.
+
+The value of this field in a matching BBDB record should be a key
+from `gnus-alias-identity-alist'.  Defaults to `gnus-alias'."
+  :type 'symbol
+  :group 'gnus-alias)
+
+;; ---------------------------------------------------------------------------
 (defcustom gnus-alias-verbosity 0
   "Level of verbosity -- 0 is least, 9 is most.
 
@@ -640,6 +682,15 @@ This is needed to clean up the message when switching Identities.")
 (make-variable-buffer-local 'gnus-alias-current-identity)
 
 ;;; **************************************************************************
+(defvar gnus-alias-bbdb-last-to nil
+  "[INTERNAL] First To address already looked up in BBDB.
+
+This is used to avoid repeated BBDB lookups and repeated application
+of an Identity while editing the current message.")
+
+(make-variable-buffer-local 'gnus-alias-bbdb-last-to)
+
+;;; **************************************************************************
 (defvar gnus-alias-reply-buffer nil
   "[INTERNAL] Used to make forward act like reply.
 
@@ -655,7 +706,8 @@ it is you're doing.  Also, NEVER make this variable buffer-local via
 (defun gnus-alias-init ()
   "Add gnus-alias call to message mode hook."
   (interactive)
-  (add-hook 'message-setup-hook 'gnus-alias-determine-identity))
+  (add-hook 'message-setup-hook 'gnus-alias-determine-identity)
+  (gnus-alias-bbdb-enable))
 
 ;;; **************************************************************************
 ;;;###autoload
@@ -723,14 +775,23 @@ one."
 See `gnus-alias-identity-rules' for more information.  Optional
 LOOKUP-ONLY is a boolean that, when non-nil, says to determine the
 Identity, but don't actually use it (just return it)"
-  (let ((rules-list gnus-alias-identity-rules)
-        (message-reply-buffer (or gnus-alias-reply-buffer
-                                  message-reply-buffer))
-        current-choice first-elem class regexp which-headers
-        header header-list header-value potential-identity identity
-        rule-name)
+  (let* ((bbdb-lookup (and gnus-alias-use-bbdb-aliases
+                           (gnus-alias-bbdb-lookup)))
+         (rules-list gnus-alias-identity-rules)
+         (message-reply-buffer (or gnus-alias-reply-buffer
+                                   message-reply-buffer))
+         (identity (car-safe bbdb-lookup))
+         current-choice first-elem class regexp which-headers
+         header header-list header-value potential-identity
+         rule-name)
+
+    ;; remember the first To address even if it has no BBDB alias
+    (when (cdr-safe bbdb-lookup)
+      (setq gnus-alias-bbdb-last-to (cdr-safe bbdb-lookup)))
 
     ;; debugging
+    (when identity
+      (gnus-alias-debug 2 "[GADI] BBDB identity: <%s>\n" identity))
     (gnus-alias-dump-headers "[GADI] ")
 
     ;; loop thru all electric headers until one matches
@@ -902,8 +963,194 @@ be used with the `message-x-after-completion-functions'hook:
 This should be place in the `message-load-hook' (see gnus-alias file
 for details).  If such an argument is not needed in the current
 context, `gnus-alias-determine-identity' may be used directly in a hook."
-  (when (string= which-header "to")
-    (gnus-alias-determine-identity)))
+  (let ((header (if (consp which-header)
+                    (car which-header)
+                  which-header)))
+    (when (and (stringp header)
+               (string= (downcase header) "to"))
+      (gnus-alias-determine-identity))))
+
+;;; **************************************************************************
+;;; ***** BBDB alias support
+;;; **************************************************************************
+(defun gnus-alias-bbdb-enable ()
+  "Enable hooks and advice for BBDB alias lookup."
+  (add-hook 'message-mode-hook 'gnus-alias-bbdb-setup)
+  (add-hook 'message-send-hook 'gnus-alias-bbdb-maybe-use-identity)
+  (add-hook 'bbdb-complete-mail-hook 'gnus-alias-bbdb-after-completion)
+  (add-hook 'message-x-after-completion-functions
+            'gnus-alias-bbdb-after-completion)
+  (when (and (fboundp 'message-tab)
+             (fboundp 'advice-add)
+             (fboundp 'advice-member-p)
+             (not (advice-member-p 'gnus-alias-bbdb-message-tab-advice
+                                   'message-tab)))
+    (advice-add 'message-tab :around
+                'gnus-alias-bbdb-message-tab-advice)))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-disable ()
+  "Disable hooks and advice for BBDB alias lookup."
+  (remove-hook 'message-mode-hook 'gnus-alias-bbdb-setup)
+  (remove-hook 'message-send-hook 'gnus-alias-bbdb-maybe-use-identity)
+  (remove-hook 'bbdb-complete-mail-hook 'gnus-alias-bbdb-after-completion)
+  (remove-hook 'message-x-after-completion-functions
+               'gnus-alias-bbdb-after-completion)
+  (when (and (fboundp 'message-tab)
+             (fboundp 'advice-member-p)
+             (advice-member-p 'gnus-alias-bbdb-message-tab-advice
+                              'message-tab))
+    (advice-remove 'message-tab 'gnus-alias-bbdb-message-tab-advice)))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-available-p ()
+  "Return non-nil if BBDB lookup functions are available."
+  (and (or (fboundp 'bbdb-message-search)
+           (require 'bbdb-com nil t))
+       (fboundp 'bbdb-message-search)))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-first-to-address ()
+  "Return the email address of the first recipient in the To header."
+  (save-excursion
+    (save-restriction
+      (message-narrow-to-headers)
+      (let ((to (message-fetch-field "To")))
+        (when to
+          (let ((address (cadr (mail-extract-address-components to))))
+            (when (and (stringp address)
+                       (not (string= address ""))
+                       (save-match-data (string-match "@" address)))
+              address)))))))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-address-alias (address)
+  "Return the Identity alias for the BBDB record matching ADDRESS."
+  (when (gnus-alias-bbdb-available-p)
+    (let ((records (bbdb-message-search nil address))
+          (field (if (stringp gnus-alias-bbdb-alias-field)
+                     (intern gnus-alias-bbdb-alias-field)
+                   gnus-alias-bbdb-alias-field))
+          unknown found)
+      (while (and records (not found))
+        (let* ((record (car records))
+               (value (and (fboundp 'bbdb-record-xfield)
+                           (bbdb-record-xfield record field))))
+          (when value
+            (setq unknown (if (stringp value)
+                              value
+                            (format "%s" value)))
+            (setq unknown (replace-regexp-in-string
+                           "\\`[ \t\n]+\\|[ \t\n]+\\'" "" unknown))
+            (when (and (not (string= unknown ""))
+                       (assoc-string unknown gnus-alias-identity-alist t))
+              (setq found unknown))))
+        (setq records (cdr records)))
+      (when (and (not found) unknown)
+        (gnus-alias-debug 2 "[BBDB] Unknown Identity: <%s>\n" unknown))
+      found)))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-lookup ()
+  "Return \(IDENTITY . ADDRESS) for the first To address.
+
+IDENTITY is nil when the address has no BBDB alias or BBDB is not
+available.  Return nil when there is no usable To address."
+  (let ((address (gnus-alias-bbdb-first-to-address)))
+    (when address
+      (cons (gnus-alias-bbdb-address-alias address) address))))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-maybe-use-identity (&optional force)
+  "Use the BBDB alias Identity for the first To address, if any.
+
+Unless FORCE is non-nil, do nothing if the first To address has
+already been processed in this buffer.  Return the Identity used,
+or nil."
+  (when (and gnus-alias-use-bbdb-aliases
+             (derived-mode-p 'message-mode))
+    (let ((lookup (gnus-alias-bbdb-lookup)))
+      (when lookup
+        (let ((identity (car lookup))
+              (address (cdr lookup)))
+          (when (or force (not (equal address gnus-alias-bbdb-last-to)))
+            (setq gnus-alias-bbdb-last-to address)
+            (when identity
+              (gnus-alias-debug
+               1 "Using BBDB Identity <%s> for <%s>" identity address)
+              (save-excursion
+                (save-restriction
+                  (gnus-alias-use-identity-1 identity t))))
+            identity))))))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-in-to-header-p ()
+  "Return non-nil if point is in the To header."
+  (save-excursion
+    (let ((case-fold-search t)
+          (pos (point)))
+      (goto-char (point-min))
+      (and (re-search-forward
+            (concat "^" (regexp-quote mail-header-separator) "$") nil t)
+           (< pos (match-beginning 0))
+           (progn
+             (beginning-of-line)
+             (while (looking-at "^[ \t]+")
+               (forward-line -1))
+             (looking-at "^[ \t]*To\\s-*:"))))))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-after-completion (&optional header)
+  "Apply a BBDB alias after completion in the To header.
+
+HEADER is optional and may be passed by
+`message-x-after-completion-functions'.  With no HEADER, assume
+`bbdb-complete-mail-hook' and check whether point is in the To
+header."
+  (when gnus-alias-use-bbdb-aliases
+    (let ((which (cond
+                  ((stringp header) header)
+                  ((and (consp header) (stringp (car header)))
+                   (car header))
+                  (t nil))))
+      (when (or (and (null header)
+                     (gnus-alias-bbdb-in-to-header-p))
+                (and which (string= (downcase which) "to")))
+        (gnus-alias-bbdb-maybe-use-identity)))))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-message-tab-advice (orig-fun &rest args)
+  "Apply a BBDB alias if ORIG-FUN (`message-tab') changed the To header."
+  (let ((tick (buffer-chars-modified-tick)))
+    (prog1 (apply orig-fun args)
+      (when (and gnus-alias-use-bbdb-aliases
+                 (derived-mode-p 'message-mode)
+                 (not (equal tick (buffer-chars-modified-tick)))
+                 (gnus-alias-bbdb-in-to-header-p))
+        (gnus-alias-bbdb-maybe-use-identity)))))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-post-command ()
+  "Apply a BBDB alias once point leaves the To header."
+  (if (and gnus-alias-use-bbdb-aliases
+           (derived-mode-p 'message-mode))
+      (if gnus-alias-bbdb-last-to
+          (remove-hook 'post-command-hook
+                       'gnus-alias-bbdb-post-command t)
+        (when (not (gnus-alias-bbdb-in-to-header-p))
+          (gnus-alias-bbdb-maybe-use-identity)
+          (when gnus-alias-bbdb-last-to
+            (remove-hook 'post-command-hook
+                         'gnus-alias-bbdb-post-command t))))
+    (remove-hook 'post-command-hook 'gnus-alias-bbdb-post-command t)))
+
+;;; **************************************************************************
+(defun gnus-alias-bbdb-setup ()
+  "Set up per-buffer BBDB alias handling in Message mode."
+  (when (and gnus-alias-use-bbdb-aliases
+             (derived-mode-p 'message-mode))
+    (setq gnus-alias-bbdb-last-to nil)
+    (add-hook 'post-command-hook 'gnus-alias-bbdb-post-command nil t)))
 
 ;;; **************************************************************************
 (defun gnus-alias-resolve-alist-abbrev (abbreviation &optional seen)

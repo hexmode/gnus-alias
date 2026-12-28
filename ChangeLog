@@ -1,0 +1,24 @@
+2026-12-28  Mark A. Hershberger  <mah@everybody.org>
+
+	* gnus-alias.el (Version): Bump to 1.8.0.
+	(gnus-alias-use-bbdb-aliases): New user option.
+	(gnus-alias-bbdb-alias-field): New user option, defaulting to
+	`gnus-alias'.
+	(gnus-alias-bbdb-enable, gnus-alias-bbdb-disable)
+	(gnus-alias-bbdb-available-p, gnus-alias-bbdb-first-to-address)
+	(gnus-alias-bbdb-address-alias, gnus-alias-bbdb-lookup)
+	(gnus-alias-bbdb-maybe-use-identity)
+	(gnus-alias-bbdb-in-to-header-p)
+	(gnus-alias-bbdb-after-completion)
+	(gnus-alias-bbdb-message-tab-advice)
+	(gnus-alias-bbdb-post-command, gnus-alias-bbdb-setup): New functions
+	for selecting an Identity from a BBDB xfield for the first To
+	address.
+	(gnus-alias-bbdb-last-to): New internal buffer-local variable.
+	(gnus-alias-init): Install BBDB alias hooks.
+	(gnus-alias-determine-identity): Prefer the BBDB alias Identity for
+	the first To address when `gnus-alias-use-bbdb-aliases' is non-nil.
+	(gnus-alias-message-x-completion): Accept the message-x alist
+	argument and compare header names case-insensitively.
+
+	* README.org: New file.

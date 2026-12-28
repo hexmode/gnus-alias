@@ -1,0 +1,232 @@
+* gnus-alias
+
+~gnus-alias~ provides a simple way to switch between email identities when
+composing messages with Gnus and Message mode.  An identity is a named
+collection of message settings:
+
+- =From= header
+- =Organization= header
+- Arbitrary extra headers, such as =X-Archive: no=
+- Body text inserted above the signature
+- A signature
+
+Identities can be selected automatically from message headers, chosen
+interactively, or selected from a BBDB field attached to the recipient.
+
+* Installation
+
+Put =gnus-alias.el= on your Emacs load path, then require and initialize it
+after Message has been loaded:
+
+#+begin_src emacs-lisp
+(require 'gnus-alias)
+(gnus-alias-init)
+#+end_src
+
+With autoloads:
+
+#+begin_src emacs-lisp
+(autoload 'gnus-alias-determine-identity "gnus-alias" nil t)
+(add-hook 'message-setup-hook 'gnus-alias-determine-identity)
+#+end_src
+
+Calling =gnus-alias-init= is recommended because it also installs the BBDB
+integration hooks and other optional functionality.
+
+* Defining identities
+
+Identities are defined in =gnus-alias-identity-alist=.  Each entry is a list
+whose first element is the identity alias, followed by the six optional
+dossier elements:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-identity-alist
+      '(("personal"
+         nil                         ; Refers to
+         "Jane Doe <jane@example.com>" ; From
+         "Example Org"               ; Organization
+         (("X-Archive" . "no"))      ; Extra headers
+         nil                         ; Body
+         "Jane's signature")         ; Signature
+        ("work"
+         "personal"                  ; Inherit from personal
+         "Jane Doe <jane@work.example>"
+         "Work Org"
+         nil
+         "Work signature")))
+#+end_src
+
+The fields are:
+
+1. =Refers to= - another identity to apply first, then overlay this one.
+2. =From= - value for the =From= header.
+3. =Organization= - value for the =Organization= header.
+4. =Extra headers= - alist of additional header names and values.
+5. =Body= - text inserted near the top of the message body.
+6. =Signature= - text used as the message signature.
+
+Each value can be a string, a function returning a string, or the name of a
+variable whose value is a string.  Body and signature values can also be file
+names, in which case the file contents are used.
+
+Set =gnus-alias-default-identity= to the alias to use when no other identity
+matches:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-default-identity "personal")
+#+end_src
+
+* Automatic selection with rules
+
+=gnus-alias-identity-rules= is an ordered list of rules used by
+=gnus-alias-determine-identity=.  The first matching rule selects an identity.
+If no rule matches, =gnus-alias-default-identity= is used.
+
+A header-matching rule has the form:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-identity-rules
+      '(("Work mailing list"
+         ("to" "<.*@work\\.example>" current)
+         "work")
+        ("From work address"
+         ("from" "@work\\.example" both)
+         "work")))
+#+end_src
+
+Header rule fields are:
+
+- A header abbreviation from =gnus-alias-lookup-abbrev-alist=, or a header
+  name such as ="to"=.
+- A regular expression to match.
+- Which headers to check: =current=, =previous=, or =both=.  For replies,
+  =previous= refers to the headers of the original message.
+
+Function rules are also supported:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-identity-rules
+      '(("Work messages"
+         (lambda () (eq major-mode 'message-mode))
+         "work")))
+#+end_src
+
+See the documentation of =gnus-alias-identity-rules= for details on header
+classes, substitutions, and =gnus-alias-unknown-identity-rule=.
+
+* Selecting identities interactively
+
+Use =gnus-alias-select-identity= to choose an identity interactively:
+
+#+begin_src emacs-lisp
+(define-key message-mode-map (kbd "C-c C-i") #'gnus-alias-select-identity)
+#+end_src
+
+Use =gnus-alias-use-identity= to apply a specific identity:
+
+#+begin_src emacs-lisp
+(gnus-alias-use-identity "work")
+#+end_src
+
+When =gnus-alias-add-identity-menu= is non-nil, an =Identity= menu is added
+to Message mode.
+
+* Selecting an identity from BBDB
+
+gnus-alias can select an identity based on the first recipient in the =To=
+header by reading a custom BBDB xfield.
+
+Enable the feature:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-use-bbdb-aliases t)
+(gnus-alias-init)
+#+end_src
+
+By default the BBDB field is named =gnus-alias=.  To use a different field
+name, set =gnus-alias-bbdb-alias-field=, for example:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-bbdb-alias-field 'my-identity-field)
+#+end_src
+
+The field value must be a key from =gnus-alias-identity-alist=.  For example,
+a BBDB record for =bob@example.com= with:
+
+#+begin_example
+gnus-alias: work
+#+end_example
+
+selects the =work= identity whenever the first =To= address resolves to that
+BBDB record.
+
+The lookup runs when:
+
+- a message is set up, such as when replying;
+- the first =To= address is entered and point leaves the =To= header;
+- the first =To= address is completed through BBDB or Message completion.
+
+Only the first =To= address is used.  A BBDB alias takes precedence over
+=gnus-alias-identity-rules= and =gnus-alias-default-identity=.  If the
+address has no BBDB alias, the normal rules and default identity apply.
+
+The built-in BBDB =mail-alias= field is intended for expanding mail aliases
+and is not used by this integration.  Use a separate xfield such as
+=gnus-alias= (the default).
+
+* Replying and forwarding
+
+When replying, gnus-alias can examine both the original message headers and
+the new message headers.  To allow the same behavior when forwarding, set:
+
+#+begin_src emacs-lisp
+(setq gnus-alias-allow-forward-as-reply t)
+#+end_src
+
+* Optional integrations
+
+Message completion functions can trigger identity selection after completion.
+The older =message-x= integration is available through
+=gnus-alias-message-x-completion=:
+
+#+begin_src emacs-lisp
+(defun my-message-load-hook ()
+  (gnus-alias-init)
+  (add-hook 'message-x-after-completion-functions
+            'gnus-alias-message-x-completion))
+(add-hook 'message-load-hook #'my-message-load-hook)
+#+end_src
+
+Modern Message versions provide equivalent context-sensitive completion
+built in, and the BBDB alias integration works with those hooks as well.
+
+* Customization
+
+Use =M-x customize-group RET gnus-alias RET= or =M-x gnus-alias-customize=.
+
+Some commonly used options:
+
+- =gnus-alias-identity-alist= - available identities.
+- =gnus-alias-identity-rules= - rules for automatic selection.
+- =gnus-alias-default-identity= - fallback identity.
+- =gnus-alias-use-bbdb-aliases= - enable BBDB xfield lookup.
+- =gnus-alias-bbdb-alias-field= - BBDB xfield containing the identity alias.
+- =gnus-alias-allow-forward-as-reply= - use forwarded message headers for
+  identity rules.
+- =gnus-alias-overlay-identities= - layer new identities over old ones
+  instead of replacing them.
+- =gnus-alias-point-position= - where point is left after applying an
+  identity interactively.
+- =gnus-alias-add-identity-menu= - add the Message mode Identity menu.
+- =gnus-alias-verbosity= - debug output level (0 disables debug output).
+
+* Debugging
+
+Increase =gnus-alias-verbosity= to see rule evaluation and BBDB lookup
+messages.  Debug output is written to the buffer named by
+=gnus-alias-debug-buffer-name=, by default =*gnus-alias debug*=.
+
+* License
+
+gnus-alias is distributed under the GNU General Public License, version 2 or
+later.  See the header of =gnus-alias.el= for the full notice.
